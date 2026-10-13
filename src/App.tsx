@@ -12,9 +12,10 @@ import {
   jsonSample,
   pathAtOffset,
   parseDocument,
-  toTree,
+  toTreeLimited,
   unescapeText,
   type Format,
+  type ParseResult,
   type TreeNode,
 } from './lib/document'
 
@@ -26,6 +27,93 @@ type HistoryEntry = { id: number; format: Format; text: string; label: string }
 const HISTORY_KEY = 'structura.history.v1'
 const FONT_SIZE_KEY = 'structura.font-size.v1'
 const SPLIT_RATIO_KEY = 'structura.split-ratio.v1'
+const MAX_TREE_NODES = 20_000
+const TREE_CHILD_BATCH = 120
+const LARGE_DOCUMENT_LENGTH = 1_000_000
+const MAX_HISTORY_ENTRY_LENGTH = 750_000
+const MAX_HISTORY_TOTAL_LENGTH = 2_500_000
+
+type DocumentAnalysis = {
+  parsed: ParseResult
+  tree?: TreeNode
+  totalNodes: number
+  truncated: boolean
+  lineCount: number
+  bytes: number
+}
+
+function documentStats(text: string) {
+  let lineCount = 1
+  for (let index = 0; index < text.length; index += 1) {
+    if (text.charCodeAt(index) === 10) lineCount += 1
+  }
+  return { lineCount, bytes: new TextEncoder().encode(text).byteLength }
+}
+
+function formatFileSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function pathContains(parent: string, child: string) {
+  return child === parent || child.startsWith(`${parent}.`) || child.startsWith(`${parent}[`) || child.startsWith(`${parent}/`)
+}
+
+function analyzeDocument(text: string, format: Format): DocumentAnalysis {
+  const parsed = parseDocument(text, format)
+  const treeResult = toTreeLimited(parsed, MAX_TREE_NODES)
+  return { parsed, ...treeResult, ...documentStats(text) }
+}
+
+function useDocumentAnalysis(text: string, format: Format) {
+  const [analysis, setAnalysis] = useState<DocumentAnalysis>(() => analyzeDocument(text, format))
+  const [analyzing, setAnalyzing] = useState(false)
+  const requestId = useRef(0)
+
+  useEffect(() => {
+    const id = ++requestId.current
+    let active = true
+    let worker: Worker | undefined
+    setAnalyzing(true)
+    const timer = window.setTimeout(() => {
+      if (format === 'json') {
+        worker = new Worker(new URL('./workers/json-analysis.worker.ts', import.meta.url), { type: 'module' })
+        worker.onmessage = (event: MessageEvent<DocumentAnalysis & { id: number }>) => {
+          if (!active || event.data.id !== requestId.current) return
+          const { id: _id, ...nextAnalysis } = event.data
+          setAnalysis(nextAnalysis)
+          setAnalyzing(false)
+          worker?.terminate()
+        }
+        worker.onerror = () => {
+          if (!active || id !== requestId.current) return
+          setAnalysis({
+            parsed: { ok: false, format, error: '后台解析失败，请重新导入文档' },
+            tree: undefined,
+            totalNodes: 0,
+            truncated: false,
+            ...documentStats(text),
+          })
+          setAnalyzing(false)
+        }
+        worker.postMessage({ id, text, maxNodes: MAX_TREE_NODES })
+        return
+      }
+      if (!active || id !== requestId.current) return
+      setAnalysis(analyzeDocument(text, format))
+      setAnalyzing(false)
+    }, text.length >= LARGE_DOCUMENT_LENGTH ? 450 : 160)
+
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+      worker?.terminate()
+    }
+  }, [format, text])
+
+  return { ...analysis, analyzing }
+}
 
 function Icon({ name }: { name: string }) {
   const icons: Record<string, string> = {
@@ -63,11 +151,17 @@ function TreeRow({ node, depth = 0, selected, onSelect, onCopy, query, searchExp
   matchedPaths?: Set<string>
 }) {
   const [open, setOpen] = useState(depth < 2)
+  const [visibleChildren, setVisibleChildren] = useState(TREE_CHILD_BATCH)
   const hasChildren = Boolean(node.children?.length)
   const expanded = open || Boolean(query.trim() && searchExpandedPaths?.has(node.path))
   useEffect(() => {
-    if (hasChildren && selected.startsWith(node.path) && selected !== node.path) setOpen(true)
-  }, [hasChildren, node.path, selected])
+    if (!hasChildren || !pathContains(node.path, selected) || selected === node.path) return
+    setOpen(true)
+    const selectedChild = node.children?.findIndex((child) => pathContains(child.path, selected)) ?? -1
+    if (selectedChild >= 0) {
+      setVisibleChildren((current) => Math.max(current, Math.ceil((selectedChild + 1) / TREE_CHILD_BATCH) * TREE_CHILD_BATCH))
+    }
+  }, [hasChildren, node.children, node.path, selected])
   const copyUnlessSelecting = (
     event: React.MouseEvent<HTMLElement>,
     value: string,
@@ -120,9 +214,17 @@ function TreeRow({ node, depth = 0, selected, onSelect, onCopy, query, searchExp
           ><HighlightMatch text={node.value} query={query} /></span>
         )}
       </div>
-      {expanded && node.children?.map((child) => (
+      {expanded && node.children?.slice(0, visibleChildren).map((child) => (
         <TreeRow key={child.id} node={child} depth={depth + 1} selected={selected} onSelect={onSelect} onCopy={onCopy} query={query} searchExpandedPaths={searchExpandedPaths} matchedPaths={matchedPaths} />
       ))}
+      {expanded && node.children && visibleChildren < node.children.length && (
+        <button className="tree-load-more" style={{ marginLeft: `${30 + depth * 18}px` }} onClick={() => setVisibleChildren((count) => count + TREE_CHILD_BATCH)}>
+          再显示 {Math.min(TREE_CHILD_BATCH, node.children.length - visibleChildren)} 项 · 仍有 {node.children.length - visibleChildren} 项
+        </button>
+      )}
+      {expanded && Boolean(node.omittedChildren) && (
+        <div className="tree-omitted" style={{ marginLeft: `${30 + depth * 18}px` }}>为保持流畅，另有 {node.omittedChildren} 个节点未生成预览</div>
+      )}
     </div>
   )
 }
@@ -173,8 +275,7 @@ function App() {
   const cursorDisposableRef = useRef<monaco.IDisposable | null>(null)
   const wheelCleanupRef = useRef<(() => void) | null>(null)
 
-  const parsed = useMemo(() => parseDocument(text, format), [text, format])
-  const tree = useMemo(() => toTree(parsed), [parsed])
+  const { parsed, tree, totalNodes, truncated: treeTruncated, lineCount: leftLines, bytes, analyzing } = useDocumentAnalysis(text, format)
   const treeSearch = useMemo(() => {
     const query = treeQuery.trim().toLocaleLowerCase()
     const matches: TreeNode[] = []
@@ -282,10 +383,16 @@ function App() {
 
   const saveHistory = (nextText = text, nextFormat = format, label = '手动快照') => {
     if (!nextText.trim()) return
+    if (nextText.length > MAX_HISTORY_ENTRY_LENGTH) {
+      announce('文档较大，为避免占用过多空间，未保存历史快照')
+      return
+    }
     const entry = { id: Date.now(), format: nextFormat, text: nextText, label }
     const next = [entry, ...history.filter((item) => item.text !== nextText)].slice(0, 12)
+    while (next.reduce((total, item) => total + item.text.length, 0) > MAX_HISTORY_TOTAL_LENGTH) next.pop()
     setHistory(next)
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(next))
+    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(next)) }
+    catch { announce('本地存储空间不足，快照仅保留到本次关闭页面前') }
   }
 
   const runTransform = (compact: boolean) => {
@@ -410,6 +517,7 @@ function App() {
     wheelCleanupRef.current = () => editorElement?.removeEventListener('wheel', handleWheel)
     cursorDisposableRef.current = editor.onDidChangeCursorPosition((event) => {
       if (viewRef.current !== 'tree' && viewRef.current !== 'graph') return
+      if (textRef.current.length >= LARGE_DOCUMENT_LENGTH) return
       const model = editor.getModel()
       if (!model) return
       const offset = model.getOffsetAt(event.position)
@@ -502,8 +610,6 @@ function App() {
     announce(`已复制${kind} · ${value.length > 28 ? `${value.slice(0, 28)}…` : value}`)
   }
 
-  const leftLines = text.split('\n').length
-  const bytes = new Blob([text]).size
   const resizeContentFont = (change: number) => {
     setContentFontSize((size) => Math.min(22, Math.max(11, size + change)))
   }
@@ -539,7 +645,7 @@ function App() {
           </label>
         </div>
         <div className="top-actions">
-          <span className={`privacy-badge ${parsed.ok ? '' : 'invalid'}`}><i />{parsed.ok ? '仅本地处理' : '文档有错误'}</span>
+          <span className={`privacy-badge ${analyzing || parsed.ok ? '' : 'invalid'}`}><i />{analyzing ? '后台解析中' : parsed.ok ? '仅本地处理' : '文档有错误'}</span>
           <div className="font-control" role="group" aria-label="内容字号">
             <button onClick={() => resizeContentFont(-1)} disabled={contentFontSize <= 11} title="缩小内容字号">−</button>
             <button className="font-value" onClick={() => setContentFontSize(14)} title="恢复默认字号">{contentFontSize}</button>
@@ -567,7 +673,7 @@ function App() {
             <button onClick={unescape}><Icon name="unescape" /><span>去转义</span></button>
             <button onClick={() => transformBase64('encode')}><Icon name="base64Encode" /><span>Base64 编码</span></button>
             <button onClick={() => transformBase64('decode')}><Icon name="base64Decode" /><span>Base64 解码</span></button>
-            <button onClick={() => announce(parsed.ok ? `${format.toUpperCase()} 文档有效` : parsed.error || '文档无效')}><Icon name="validate" /><span>校验</span></button>
+            <button onClick={() => announce(analyzing ? '文档仍在后台解析，请稍候' : parsed.ok ? `${format.toUpperCase()} 文档有效` : parsed.error || '文档无效')}><Icon name="validate" /><span>校验</span></button>
             <button onClick={convert}><Icon name="convert" /><span>转为 {format === 'json' ? 'XML' : 'JSON'}</span></button>
           </div>
           <div className="rail-section">
@@ -582,7 +688,7 @@ function App() {
 
         <section className="editor-panel">
           <div className="panel-heading">
-            <div><span className={`status-dot ${parsed.ok ? '' : 'error'}`} />输入文档</div>
+            <div><span className={`status-dot ${analyzing || parsed.ok ? '' : 'error'}`} />输入文档</div>
             <span>{format.toUpperCase()}</span>
           </div>
           <div ref={editorWrapRef} className="editor-wrap" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); upload(event.dataTransfer.files[0]) }}>
@@ -595,15 +701,19 @@ function App() {
               theme={dark ? 'vs-dark' : 'light'}
               options={{
                 minimap: { enabled: false }, fontSize: contentFontSize, lineHeight: Math.round(contentFontSize * 1.65), fontLigatures: true,
-                wordWrap: 'on', stickyScroll: { enabled: true }, automaticLayout: true,
+                wordWrap: text.length >= LARGE_DOCUMENT_LENGTH ? 'off' : 'on',
+                stickyScroll: { enabled: text.length < LARGE_DOCUMENT_LENGTH },
+                folding: text.length < LARGE_DOCUMENT_LENGTH,
+                largeFileOptimizations: true,
+                automaticLayout: true,
                 padding: { top: 14 }, scrollBeyondLastLine: false, renderLineHighlight: 'gutter',
               }}
             />
           </div>
-          <div className={`editor-status ${parsed.ok ? '' : 'error'}`}>
-            <span>{parsed.ok ? '✓ 语法有效' : `! ${parsed.error}`}</span>
-            <span>{parsed.line ? `行 ${parsed.line}${parsed.column ? `，列 ${parsed.column}` : ''}` : `${leftLines} 行`}</span>
-            <span>{bytes < 1024 ? bytes : (bytes / 1024).toFixed(1)} {bytes < 1024 ? 'B' : 'KB'}</span>
+          <div className={`editor-status ${analyzing || parsed.ok ? '' : 'error'}`}>
+            <span>{analyzing ? '… 正在后台解析' : parsed.ok ? '✓ 语法有效' : `! ${parsed.error}`}</span>
+            <span>{analyzing ? `${text.length.toLocaleString()} 字符` : parsed.line ? `行 ${parsed.line}${parsed.column ? `，列 ${parsed.column}` : ''}` : `${leftLines} 行`}</span>
+            <span>{analyzing ? '统计中' : formatFileSize(bytes)}</span>
           </div>
         </section>
 
@@ -676,13 +786,16 @@ function App() {
                     <button onClick={() => navigateTreeMatches(-1)} disabled={!treeSearch.matches.length} title="上一个（Shift + Enter）">↑</button>
                     <button onClick={() => navigateTreeMatches(1)} disabled={!treeSearch.matches.length} title="下一个（Enter）">↓</button>
                   </div>
-                ) : <span className="tree-count">{tree?.children?.length ?? 0} 个顶层节点</span>}
+                ) : <span className="tree-count">{analyzing ? '解析中…' : treeTruncated ? `已预览 ${totalNodes.toLocaleString()} 个节点` : `${tree?.children?.length ?? 0} 个顶层节点`}</span>}
               </div>
               <div className="tree-content" ref={treeContentRef}>
-                {tree ? (
-                  <TreeRow node={tree} selected={path} onSelect={selectTreeNode} onCopy={copyTreeContent} query={treeQuery} searchExpandedPaths={treeSearch.searchExpandedPaths} matchedPaths={treeSearch.matchedPaths} />
+                {!analyzing && tree ? (
+                  <>
+                    {treeTruncated && <div className="large-document-notice">文档较大，树视图仅生成前 {totalNodes.toLocaleString()} 个节点；编辑、格式化和导出仍使用完整内容。</div>}
+                    <TreeRow node={tree} selected={path} onSelect={selectTreeNode} onCopy={copyTreeContent} query={treeQuery} searchExpandedPaths={treeSearch.searchExpandedPaths} matchedPaths={treeSearch.matchedPaths} />
+                  </>
                 ) : (
-                  <div className="empty-state"><b>无法生成树</b><span>修正文档错误后将在这里显示结构</span></div>
+                  <div className="empty-state"><b>{analyzing ? '正在后台解析' : '无法生成树'}</b><span>{analyzing ? '大型文档解析期间仍可继续编辑' : '修正文档错误后将在这里显示结构'}</span></div>
                 )}
               </div>
               <div className="path-bar"><span>{format === 'json' ? 'JSONPath' : 'XPath'}</span><code>{path}</code><button onClick={() => navigator.clipboard.writeText(path)}>复制</button></div>
@@ -691,8 +804,8 @@ function App() {
 
           {view === 'graph' && (
             <div className="graph-view">
-              {tree ? <GraphView tree={tree} selectedPath={path} onSelect={selectTreeNode} dark={dark} /> : (
-                <div className="empty-state"><b>无法生成关系图</b><span>修正文档错误后将在这里显示结构</span></div>
+              {!analyzing && tree ? <GraphView tree={tree} selectedPath={path} onSelect={selectTreeNode} dark={dark} /> : (
+                <div className="empty-state"><b>{analyzing ? '正在后台解析' : '无法生成关系图'}</b><span>{analyzing ? '大型文档解析期间仍可继续编辑' : '修正文档错误后将在这里显示结构'}</span></div>
               )}
             </div>
           )}

@@ -8,6 +8,13 @@ export type TreeNode = {
   value?: string
   copyValue?: string
   children?: TreeNode[]
+  omittedChildren?: number
+}
+
+export type TreeBuildResult = {
+  tree?: TreeNode
+  totalNodes: number
+  truncated: boolean
 }
 
 export type ParseResult = {
@@ -253,27 +260,49 @@ function serializeXml(document: XMLDocument, compact: boolean): string {
   return nodes.map((node) => render(node, 0)).join(compact ? '' : '\n')
 }
 
-function jsonTree(value: unknown, label: string, path: string): TreeNode {
+type TreeBudget = { remaining: number; totalNodes: number; truncated: boolean }
+
+function jsonTree(value: unknown, label: string, path: string, budget: TreeBudget): TreeNode {
+  budget.remaining -= 1
+  budget.totalNodes += 1
   const id = `${path}:${label}`
   if (Array.isArray(value)) {
+    const children: TreeNode[] = []
+    for (let index = 0; index < value.length && budget.remaining > 0; index += 1) {
+      children.push(jsonTree(value[index], String(index), `${path}[${index}]`, budget))
+    }
+    const omittedChildren = value.length - children.length
+    if (omittedChildren) budget.truncated = true
     return {
       id,
       label,
       path,
       type: `array · ${value.length}`,
-      children: value.map((item, index) => jsonTree(item, String(index), `${path}[${index}]`)),
+      children: children.length ? children : undefined,
+      omittedChildren: omittedChildren || undefined,
     }
   }
   if (value !== null && typeof value === 'object') {
     const entries = Object.entries(value as Record<string, unknown>)
+    const children: TreeNode[] = []
+    for (let index = 0; index < entries.length && budget.remaining > 0; index += 1) {
+      const [key, item] = entries[index]
+      children.push(jsonTree(
+        item,
+        key,
+        /^[$A-Z_][0-9A-Z_$]*$/i.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`,
+        budget,
+      ))
+    }
+    const omittedChildren = entries.length - children.length
+    if (omittedChildren) budget.truncated = true
     return {
       id,
       label,
       path,
       type: `object · ${entries.length}`,
-      children: entries.map(([key, item]) =>
-        jsonTree(item, key, /^[$A-Z_][0-9A-Z_$]*$/i.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`),
-      ),
+      children: children.length ? children : undefined,
+      omittedChildren: omittedChildren || undefined,
     }
   }
   return {
@@ -323,10 +352,18 @@ function xmlTree(element: Element, path: string): TreeNode {
 }
 
 export function toTree(parsed: ParseResult): TreeNode | undefined {
-  if (!parsed.ok) return undefined
-  if (parsed.format === 'json') return jsonTree(parsed.value, 'root', '$')
+  return toTreeLimited(parsed, Number.MAX_SAFE_INTEGER).tree
+}
+
+export function toTreeLimited(parsed: ParseResult, maxNodes = 20_000): TreeBuildResult {
+  if (!parsed.ok) return { tree: undefined, totalNodes: 0, truncated: false }
+  if (parsed.format === 'json') {
+    const budget: TreeBudget = { remaining: Math.max(1, maxNodes), totalNodes: 0, truncated: false }
+    const tree = jsonTree(parsed.value, 'root', '$', budget)
+    return { tree, totalNodes: budget.totalNodes, truncated: budget.truncated }
+  }
   const document = parsed.value as XMLDocument
-  return xmlTree(document.documentElement, '')
+  return { tree: xmlTree(document.documentElement, ''), totalNodes: 0, truncated: false }
 }
 
 function valueToXml(value: unknown, name: string, depth = 0): string {

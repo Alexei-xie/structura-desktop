@@ -30,6 +30,8 @@ const HEADER_HEIGHT = 42
 const ROW_HEIGHT = 31
 const LEVEL_GAP = 390
 const NODE_GAP = 32
+const GRAPH_ROW_LIMIT = 80
+const MAX_GRAPH_NODES = 200
 
 function displayValue(node: TreeNode) {
   if (node.value !== undefined) return node.value
@@ -40,7 +42,8 @@ function displayValue(node: TreeNode) {
 
 const GraphCard = memo(({ data }: NodeProps<GraphCardNode>) => {
   const { treeNode, selectedPath, onSelect, isRoot } = data
-  const rows = treeNode.children?.length ? treeNode.children : [treeNode]
+  const allRows = treeNode.children?.length ? treeNode.children : [treeNode]
+  const rows = allRows.slice(0, GRAPH_ROW_LIMIT)
 
   return (
     <div className={`graph-card ${selectedPath === treeNode.path ? 'selected' : ''}`}>
@@ -79,6 +82,9 @@ const GraphCard = memo(({ data }: NodeProps<GraphCardNode>) => {
             </div>
           )
         })}
+        {allRows.length > rows.length && (
+          <div className="graph-card-more">另有 {allRows.length - rows.length} 项未显示</div>
+        )}
       </div>
     </div>
   )
@@ -90,8 +96,9 @@ function buildGraph(tree: TreeNode, selectedPath: string, onSelect: (node: TreeN
   const nodes: GraphCardNode[] = []
   const edges: Edge[] = []
 
-  const placeNode = (node: TreeNode, depth: number, top: number): number => {
-    const rows = node.children?.length || 1
+  const placeNode = (node: TreeNode, depth: number, top: number): number | undefined => {
+    if (nodes.length >= MAX_GRAPH_NODES) return undefined
+    const rows = Math.min(node.children?.length || 1, GRAPH_ROW_LIMIT)
     const cardHeight = HEADER_HEIGHT + rows * ROW_HEIGHT
     nodes.push({
       id: node.id,
@@ -102,10 +109,11 @@ function buildGraph(tree: TreeNode, selectedPath: string, onSelect: (node: TreeN
       deletable: false,
     })
 
-    const graphChildren = node.children?.filter((child) => child.children?.length) ?? []
+    const graphChildren = node.children?.slice(0, GRAPH_ROW_LIMIT).filter((child) => child.children?.length) ?? []
     let childTop = top
     for (const child of graphChildren) {
       const subtreeHeight = placeNode(child, depth + 1, childTop)
+      if (subtreeHeight === undefined) break
       edges.push({
         id: `${node.id}->${child.id}`,
         source: node.id,
@@ -200,7 +208,7 @@ function GraphCanvas({ tree, selectedPath, onSelect, dark }: {
     >
       <Background gap={18} size={1} />
       <Controls showInteractive={false} />
-      <div className="graph-hint">拖拽卡片标题 · 拖动画布 · 滚轮缩放</div>
+      <div className="graph-hint">拖拽卡片标题 · 拖动画布 · 滚轮缩放 · 大型结构最多展示 {MAX_GRAPH_NODES} 张卡片</div>
     </ReactFlow>
   )
 }
