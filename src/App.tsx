@@ -716,7 +716,7 @@ function App() {
         </section>
       </section>
 
-      <footer className="footer"><span><i />所有解析均在浏览器本地完成</span><span>Structura v0.1 · JSON / XML</span></footer>
+      <footer className="footer"><span><i />所有解析均在浏览器本地完成</span><span>Structura v0.1.1 · JSON / XML</span></footer>
       {toast && <div className="toast">{toast}</div>}
     </main>
   )
