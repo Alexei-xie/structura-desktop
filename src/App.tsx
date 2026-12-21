@@ -1,7 +1,10 @@
-import Editor, { DiffEditor, loader, type DiffOnMount, type OnMount } from '@monaco-editor/react'
-import * as monaco from 'monaco-editor'
-import { useEffect, useMemo, useRef, useState } from 'react'
-import GraphView from './components/GraphView'
+import type { OnMount } from '@monaco-editor/react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import type { monaco } from './lib/monaco'
+import TreeView from './components/TreeView'
+import { useHistory } from './hooks/useHistory'
+import { useDocumentAnalysis, LARGE_DOCUMENT_LENGTH } from './hooks/useDocumentAnalysis'
+import { nodeAtOffset } from './lib/tree'
 import { isDesktopApp, openTextDocument, saveTextDocument } from './lib/desktop'
 import {
   decodeBase64,
@@ -10,109 +13,23 @@ import {
   encodeBase64,
   formatDocument,
   jsonSample,
-  pathAtOffset,
-  parseDocument,
-  toTreeLimited,
   unescapeText,
   type Format,
-  type ParseResult,
   type TreeNode,
 } from './lib/document'
 
-loader.config({ monaco })
+const Editor = lazy(() => import('./lib/monaco'))
+const DocumentDiff = lazy(() => import('./components/DocumentDiff'))
+const GraphView = lazy(() => import('./components/GraphView'))
 
 type View = 'tree' | 'graph' | 'source' | 'diff' | 'history'
-type HistoryEntry = { id: number; format: Format; text: string; label: string }
-
-const HISTORY_KEY = 'structura.history.v1'
 const FONT_SIZE_KEY = 'structura.font-size.v1'
 const SPLIT_RATIO_KEY = 'structura.split-ratio.v1'
-const MAX_TREE_NODES = 20_000
-const TREE_CHILD_BATCH = 120
-const LARGE_DOCUMENT_LENGTH = 1_000_000
-const MAX_HISTORY_ENTRY_LENGTH = 750_000
-const MAX_HISTORY_TOTAL_LENGTH = 2_500_000
-
-type DocumentAnalysis = {
-  parsed: ParseResult
-  tree?: TreeNode
-  totalNodes: number
-  truncated: boolean
-  lineCount: number
-  bytes: number
-}
-
-function documentStats(text: string) {
-  let lineCount = 1
-  for (let index = 0; index < text.length; index += 1) {
-    if (text.charCodeAt(index) === 10) lineCount += 1
-  }
-  return { lineCount, bytes: new TextEncoder().encode(text).byteLength }
-}
 
 function formatFileSize(bytes: number) {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-}
-
-function pathContains(parent: string, child: string) {
-  return child === parent || child.startsWith(`${parent}.`) || child.startsWith(`${parent}[`) || child.startsWith(`${parent}/`)
-}
-
-function analyzeDocument(text: string, format: Format): DocumentAnalysis {
-  const parsed = parseDocument(text, format)
-  const treeResult = toTreeLimited(parsed, MAX_TREE_NODES)
-  return { parsed, ...treeResult, ...documentStats(text) }
-}
-
-function useDocumentAnalysis(text: string, format: Format) {
-  const [analysis, setAnalysis] = useState<DocumentAnalysis>(() => analyzeDocument(text, format))
-  const [analyzing, setAnalyzing] = useState(false)
-  const requestId = useRef(0)
-
-  useEffect(() => {
-    const id = ++requestId.current
-    let active = true
-    let worker: Worker | undefined
-    setAnalyzing(true)
-    const timer = window.setTimeout(() => {
-      if (format === 'json') {
-        worker = new Worker(new URL('./workers/json-analysis.worker.ts', import.meta.url), { type: 'module' })
-        worker.onmessage = (event: MessageEvent<DocumentAnalysis & { id: number }>) => {
-          if (!active || event.data.id !== requestId.current) return
-          const { id: _id, ...nextAnalysis } = event.data
-          setAnalysis(nextAnalysis)
-          setAnalyzing(false)
-          worker?.terminate()
-        }
-        worker.onerror = () => {
-          if (!active || id !== requestId.current) return
-          setAnalysis({
-            parsed: { ok: false, format, error: '后台解析失败，请重新导入文档' },
-            tree: undefined,
-            totalNodes: 0,
-            truncated: false,
-            ...documentStats(text),
-          })
-          setAnalyzing(false)
-        }
-        worker.postMessage({ id, text, maxNodes: MAX_TREE_NODES })
-        return
-      }
-      if (!active || id !== requestId.current) return
-      setAnalysis(analyzeDocument(text, format))
-      setAnalyzing(false)
-    }, text.length >= LARGE_DOCUMENT_LENGTH ? 450 : 160)
-
-    return () => {
-      active = false
-      window.clearTimeout(timer)
-      worker?.terminate()
-    }
-  }, [format, text])
-
-  return { ...analysis, analyzing }
 }
 
 function Icon({ name }: { name: string }) {
@@ -121,112 +38,6 @@ function Icon({ name }: { name: string }) {
     base64Encode: '64+', base64Decode: '64−', copy: '⧉', clear: '×', theme: '◐', tree: '⌘', graph: '⌯', code: '</>', diff: '±', history: '◴',
   }
   return <span className="icon">{icons[name] ?? '·'}</span>
-}
-
-function HighlightMatch({ text, query }: { text: string; query: string }) {
-  const needle = query.trim().toLocaleLowerCase()
-  if (!needle) return <>{text}</>
-  const lowerText = text.toLocaleLowerCase()
-  const parts: React.ReactNode[] = []
-  let cursor = 0
-  let matchIndex = lowerText.indexOf(needle)
-  while (matchIndex >= 0) {
-    if (matchIndex > cursor) parts.push(text.slice(cursor, matchIndex))
-    parts.push(<mark key={`${matchIndex}-${cursor}`} className="tree-match">{text.slice(matchIndex, matchIndex + needle.length)}</mark>)
-    cursor = matchIndex + needle.length
-    matchIndex = lowerText.indexOf(needle, cursor)
-  }
-  if (cursor < text.length) parts.push(text.slice(cursor))
-  return <>{parts.length ? parts : text}</>
-}
-
-function TreeRow({ node, depth = 0, selected, onSelect, onCopy, query, searchExpandedPaths, matchedPaths }: {
-  node: TreeNode
-  depth?: number
-  selected: string
-  onSelect: (node: TreeNode) => void
-  onCopy: (value: string, kind: '属性' | '值') => void
-  query: string
-  searchExpandedPaths?: Set<string>
-  matchedPaths?: Set<string>
-}) {
-  const [open, setOpen] = useState(depth < 2)
-  const [visibleChildren, setVisibleChildren] = useState(TREE_CHILD_BATCH)
-  const hasChildren = Boolean(node.children?.length)
-  const expanded = open || Boolean(query.trim() && searchExpandedPaths?.has(node.path))
-  useEffect(() => {
-    if (!hasChildren || !pathContains(node.path, selected) || selected === node.path) return
-    setOpen(true)
-    const selectedChild = node.children?.findIndex((child) => pathContains(child.path, selected)) ?? -1
-    if (selectedChild >= 0) {
-      setVisibleChildren((current) => Math.max(current, Math.ceil((selectedChild + 1) / TREE_CHILD_BATCH) * TREE_CHILD_BATCH))
-    }
-  }, [hasChildren, node.children, node.path, selected])
-  const copyUnlessSelecting = (
-    event: React.MouseEvent<HTMLElement>,
-    value: string,
-    kind: '属性' | '值',
-  ) => {
-    event.stopPropagation()
-    const selection = window.getSelection()
-    const selectedText = selection?.toString() ?? ''
-    if (selectedText && selection?.anchorNode && event.currentTarget.contains(selection.anchorNode)) return
-    onCopy(value, kind)
-  }
-  return (
-    <div>
-      <div
-        className={`tree-row ${selected === node.path ? 'selected' : ''} ${matchedPaths?.has(node.path) ? 'search-hit' : ''}`}
-        data-tree-path={node.path}
-        style={{ paddingLeft: `${12 + depth * 18}px` }}
-        onClick={() => { onSelect(node); if (hasChildren) setOpen((value) => !value) }}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault()
-            onSelect(node)
-            if (hasChildren) setOpen((value) => !value)
-          }
-        }}
-        role="button"
-        tabIndex={0}
-        title={node.path}
-      >
-        <span className={`chevron ${expanded ? 'open' : ''}`}>{hasChildren ? '›' : '·'}</span>
-        <span
-          className="node-label"
-          onMouseDown={(event) => event.stopPropagation()}
-          onClick={(event) => copyUnlessSelecting(event, node.label, '属性')}
-          onKeyDown={(event) => { if (event.key === 'Enter') onCopy(node.label, '属性') }}
-          role="button"
-          tabIndex={0}
-          title={`单击复制属性；拖拽可选择部分字符：${node.label}`}
-        ><HighlightMatch text={node.label} query={query} /></span>
-        <span className={`node-type ${node.type.split(' ')[0]}`}>{node.type}</span>
-        {node.value !== undefined && (
-          <span
-            className="node-value"
-            onMouseDown={(event) => event.stopPropagation()}
-            onClick={(event) => copyUnlessSelecting(event, node.copyValue ?? node.value ?? '', '值')}
-            onKeyDown={(event) => { if (event.key === 'Enter') onCopy(node.copyValue ?? node.value ?? '', '值') }}
-            role="button"
-            tabIndex={0}
-            title="单击复制原始值；拖拽可选择部分字符"
-          ><HighlightMatch text={node.value} query={query} /></span>
-        )}
-      </div>
-      {expanded && node.children?.slice(0, visibleChildren).map((child) => (
-        <TreeRow key={child.id} node={child} depth={depth + 1} selected={selected} onSelect={onSelect} onCopy={onCopy} query={query} searchExpandedPaths={searchExpandedPaths} matchedPaths={matchedPaths} />
-      ))}
-      {expanded && node.children && visibleChildren < node.children.length && (
-        <button className="tree-load-more" style={{ marginLeft: `${30 + depth * 18}px` }} onClick={() => setVisibleChildren((count) => count + TREE_CHILD_BATCH)}>
-          再显示 {Math.min(TREE_CHILD_BATCH, node.children.length - visibleChildren)} 项 · 仍有 {node.children.length - visibleChildren} 项
-        </button>
-      )}
-      {expanded && Boolean(node.omittedChildren) && (
-        <div className="tree-omitted" style={{ marginLeft: `${30 + depth * 18}px` }}>为保持流畅，另有 {node.omittedChildren} 个节点未生成预览</div>
-      )}
-    </div>
-  )
 }
 
 function App() {
@@ -255,10 +66,9 @@ function App() {
   const [treeQuery, setTreeQuery] = useState('')
   const [currentTreeMatch, setCurrentTreeMatch] = useState(-1)
   const [toast, setToast] = useState('')
-  const [history, setHistory] = useState<HistoryEntry[]>(() => {
-    try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]') }
-    catch { return [] }
-  })
+  const announce = (message: string) => setToast(message)
+  const { history, save, clear, automatic, toggle } = useHistory(announce)
+  const [selectedId, setSelectedId] = useState<string>()
   const fileInput = useRef<HTMLInputElement>(null)
   const diffFileInput = useRef<HTMLInputElement>(null)
   const workspaceRef = useRef<HTMLElement>(null)
@@ -266,21 +76,20 @@ function App() {
   const diffEditorWrapRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
   const diffEditorRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null)
-  const diffDisposablesRef = useRef<monaco.IDisposable[]>([])
   const treeContentRef = useRef<HTMLDivElement>(null)
-  const textRef = useRef(text)
-  const formatRef = useRef(format)
+  const treeRef = useRef<TreeNode>()
+  const selecting = useRef(false)
   const viewRef = useRef(view)
   const scrollDisposableRef = useRef<monaco.IDisposable | null>(null)
   const cursorDisposableRef = useRef<monaco.IDisposable | null>(null)
   const wheelCleanupRef = useRef<(() => void) | null>(null)
 
-  const { parsed, tree, totalNodes, truncated: treeTruncated, lineCount: leftLines, bytes, analyzing } = useDocumentAnalysis(text, format)
+  const { parsed, tree, totalNodes, truncated: treeTruncated, lineCount: leftLines, bytes, analyzing, warning } = useDocumentAnalysis(text, format)
   const treeSearch = useMemo(() => {
     const query = treeQuery.trim().toLocaleLowerCase()
     const matches: TreeNode[] = []
     const searchExpandedPaths = new Set<string>()
-    if (!tree || !query) return { matches, searchExpandedPaths: undefined, matchedPaths: undefined }
+    if (!tree || !query || analyzing || view !== 'tree') return { matches, searchExpandedPaths: undefined, matchedPaths: undefined }
     const visit = (node: TreeNode): boolean => {
       const ownMatch = [node.label, node.value, node.copyValue, node.path, node.type]
         .some((value) => value?.toLocaleLowerCase().includes(query))
@@ -291,9 +100,9 @@ function App() {
     }
     visit(tree)
     return { matches, searchExpandedPaths, matchedPaths: new Set(matches.map((node) => node.path)) }
-  }, [tree, treeQuery])
+  }, [tree, treeQuery, analyzing, view])
   const diffValues = useMemo(() => {
-    if (!normalizeDiff) return { original: text, modified: compareText }
+    if (view !== 'diff' || !normalizeDiff) return { original: text, modified: compareText }
     const normalize = (value: string) => {
       if (!value.trim()) return value
       const valueFormat = detectFormat(value)
@@ -301,7 +110,12 @@ function App() {
       catch { return value }
     }
     return { original: normalize(text), modified: normalize(compareText) }
-  }, [compareText, normalizeDiff, text])
+  }, [compareText, normalizeDiff, text, view])
+  const preview = useMemo(() => {
+    if (view !== 'source' || analyzing) return undefined
+    try { return { result: convertDocument(text, format) } }
+    catch (error) { return { error: error instanceof Error ? error.message : '转换失败' } }
+  }, [text, format, view, analyzing])
 
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light'
@@ -349,68 +163,46 @@ function App() {
     if (autoDetect && text.trim()) setFormat(detectFormat(text))
   }, [text, autoDetect])
 
-  useEffect(() => { textRef.current = text }, [text])
-  useEffect(() => { formatRef.current = format }, [format])
   useEffect(() => { viewRef.current = view }, [view])
-
   useEffect(() => {
-    setPath(format === 'json' ? '$' : tree?.path ?? '/')
-  }, [format])
+    treeRef.current = analyzing ? undefined : tree
+    if (analyzing) return
+    const editor = editorRef.current
+    const position = editor?.getPosition()
+    const offset = position && editor?.getModel()?.getOffsetAt(position)
+    const selection = tree && nodeAtOffset(tree, offset ?? 0)
+    setPath(selection?.path ?? (format === 'json' ? '$' : '/'))
+    setSelectedId(selection?.id)
+  }, [analyzing, tree, format])
 
-  useEffect(() => {
-    setCurrentTreeMatch(-1)
-  }, [treeQuery, tree])
-
-  useEffect(() => {
-    if (view !== 'tree') return
-    const frame = window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        const rows = treeContentRef.current?.querySelectorAll<HTMLElement>('[data-tree-path]')
-        const target = rows ? [...rows].find((row) => row.dataset.treePath === path) : undefined
-        target?.scrollIntoView({ block: 'center', behavior: 'auto' })
-      })
-    })
-    return () => window.cancelAnimationFrame(frame)
-  }, [path, view])
-
+  useEffect(() => { setCurrentTreeMatch(-1) }, [treeQuery, tree])
   useEffect(() => {
     if (!toast) return
     const timer = window.setTimeout(() => setToast(''), 2200)
     return () => window.clearTimeout(timer)
   }, [toast])
 
-  const announce = (message: string) => setToast(message)
-
-  const saveHistory = (nextText = text, nextFormat = format, label = '手动快照') => {
-    if (!nextText.trim()) return
-    if (nextText.length > MAX_HISTORY_ENTRY_LENGTH) {
-      announce('文档较大，为避免占用过多空间，未保存历史快照')
-      return
-    }
-    const entry = { id: Date.now(), format: nextFormat, text: nextText, label }
-    const next = [entry, ...history.filter((item) => item.text !== nextText)].slice(0, 12)
-    while (next.reduce((total, item) => total + item.text.length, 0) > MAX_HISTORY_TOTAL_LENGTH) next.pop()
-    setHistory(next)
-    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(next)) }
-    catch { announce('本地存储空间不足，快照仅保留到本次关闭页面前') }
+  const snapshot = (label: string) => ({ text, format, label })
+  const canReplace = () => automatic || !text.trim() || window.confirm('自动快照已关闭，是否替换当前文档？')
+  const clearMain = () => {
+    if (!canReplace()) return
+    save('已清空', [snapshot('清空前快照')])
+    setText('')
   }
-
   const runTransform = (compact: boolean) => {
     try {
       const result = formatDocument(text, format, compact)
+      save(compact ? '已压缩文档' : '格式化完成', [snapshot(compact ? '压缩前快照' : '格式化前快照')])
       setText(result)
-      saveHistory(result, format, compact ? '压缩前快照' : '格式化快照')
-      announce(compact ? '已压缩文档' : '格式化完成')
     } catch (error) { announce(error instanceof Error ? error.message : '处理失败') }
   }
 
   const unescape = () => {
     try {
       const result = unescapeText(text)
-      saveHistory(text, format, '去转义前快照')
+      save('去转义完成', [snapshot('去转义前快照')])
       setText(result)
       if (autoDetect) setFormat(detectFormat(result))
-      announce('去转义完成')
     } catch (error) { announce(error instanceof Error ? error.message : '去转义失败') }
   }
 
@@ -418,10 +210,10 @@ function App() {
     if (!text) return announce('请先输入需要处理的内容')
     try {
       const result = mode === 'encode' ? encodeBase64(text) : decodeBase64(text)
-      saveHistory(text, format, mode === 'encode' ? 'Base64 编码前' : 'Base64 解码前')
+      const label = mode === 'encode' ? 'Base64 编码' : 'Base64 解码'
+      save(label + '完成', [snapshot(label + '前')])
       setText(result)
       if (mode === 'decode' && autoDetect && result.trim()) setFormat(detectFormat(result))
-      announce(mode === 'encode' ? 'Base64 编码完成' : 'Base64 解码完成')
     } catch (error) {
       announce(error instanceof Error ? error.message : 'Base64 处理失败')
     }
@@ -429,19 +221,21 @@ function App() {
 
   const convert = () => {
     try {
-      const result = convertDocument(text, format)
-      saveHistory(text, format, `${format.toUpperCase()} 转换前`)
+      const result = preview?.result ?? convertDocument(text, format)
+      if (!canReplace()) return
+      save(`已转换为 ${result.format.toUpperCase()}`, [snapshot(`${format.toUpperCase()} 转换前`)])
       setText(result.text)
       setFormat(result.format)
       setAutoDetect(false)
       setView('tree')
-      announce(`已转换为 ${result.format.toUpperCase()}`)
     } catch (error) { announce(error instanceof Error ? error.message : '转换失败') }
   }
 
   const copy = async () => {
-    await navigator.clipboard.writeText(text)
-    announce('内容已复制')
+    try {
+      await navigator.clipboard.writeText(text)
+      announce('内容已复制')
+    } catch { announce('无法写入剪贴板') }
   }
 
   const download = async () => {
@@ -463,6 +257,14 @@ function App() {
     announce('文件已导出')
   }
 
+  const importMain = (content: string, name: string) => {
+    if (!canReplace()) return
+    const nextFormat = name.toLowerCase().endsWith('.xml') ? 'xml' : detectFormat(content)
+    save('已导入 ' + name, [snapshot('导入前快照'), { text: content, format: nextFormat, label: '导入 · ' + name }])
+    setText(content)
+    setFormat(nextFormat)
+  }
+
   const openDocument = async (target: 'main' | 'compare') => {
     if (!isDesktopApp()) {
       if (target === 'main') fileInput.current?.click()
@@ -477,11 +279,7 @@ function App() {
         announce(`已载入右侧文档 · ${document.name}`)
         return
       }
-      const nextFormat = document.name.toLowerCase().endsWith('.xml') ? 'xml' : detectFormat(document.content)
-      setText(document.content)
-      setFormat(nextFormat)
-      saveHistory(document.content, nextFormat, `导入 · ${document.name}`)
-      announce(`已导入 ${document.name}`)
+      importMain(document.content, document.name)
     } catch (error) {
       announce(error instanceof Error ? error.message : '文件读取失败')
     }
@@ -489,12 +287,15 @@ function App() {
 
   const upload = async (file?: File) => {
     if (!file) return
-    const content = await file.text()
-    setText(content)
-    setFormat(file.name.toLowerCase().endsWith('.xml') ? 'xml' : detectFormat(content))
-    saveHistory(content, detectFormat(content), `导入 · ${file.name}`)
-    announce(`已导入 ${file.name}`)
+    try { importMain(await file.text(), file.name) }
+    catch { announce('文件读取失败') }
   }
+
+  useEffect(() => () => {
+    cursorDisposableRef.current?.dispose()
+    scrollDisposableRef.current?.dispose()
+    wheelCleanupRef.current?.()
+  }, [])
 
   const editorMounted: OnMount = (editor) => {
     editorRef.current = editor
@@ -517,11 +318,11 @@ function App() {
     wheelCleanupRef.current = () => editorElement?.removeEventListener('wheel', handleWheel)
     cursorDisposableRef.current = editor.onDidChangeCursorPosition((event) => {
       if (viewRef.current !== 'tree' && viewRef.current !== 'graph') return
-      if (textRef.current.length >= LARGE_DOCUMENT_LENGTH) return
       const model = editor.getModel()
-      if (!model) return
-      const offset = model.getOffsetAt(event.position)
-      setPath(pathAtOffset(textRef.current, formatRef.current, offset))
+      if (!model || !treeRef.current || selecting.current) return
+      const node = nodeAtOffset(treeRef.current, model.getOffsetAt(event.position))
+      setPath(node.path)
+      setSelectedId(node.id)
     })
   }
 
@@ -540,26 +341,14 @@ function App() {
       if (originalLines === 0) added += modifiedLines
       else if (modifiedLines === 0) removed += originalLines
       else {
-        modified += Math.max(originalLines, modifiedLines)
+        modified += Math.min(originalLines, modifiedLines)
         if (modifiedLines > originalLines) added += modifiedLines - originalLines
         if (originalLines > modifiedLines) removed += originalLines - modifiedLines
       }
     }
-    setDiffStats({ changes: changes.length, added, removed, modified })
-    setCurrentDiff((value) => changes.length ? Math.min(Math.max(value, 1), changes.length) : 0)
-  }
-
-  const diffEditorMounted: DiffOnMount = (editor) => {
-    diffEditorRef.current = editor
-    diffDisposablesRef.current.forEach((disposable) => disposable.dispose())
-    const originalEditor = editor.getOriginalEditor()
-    const modifiedEditor = editor.getModifiedEditor()
-    diffDisposablesRef.current = [
-      editor.onDidUpdateDiff(() => refreshDiffStats(editor)),
-      originalEditor.onDidChangeModelContent(() => setText(originalEditor.getValue())),
-      modifiedEditor.onDidChangeModelContent(() => setCompareText(modifiedEditor.getValue())),
-    ]
-    window.setTimeout(() => refreshDiffStats(editor), 0)
+    setDiffStats(prev => prev.changes === changes.length && prev.added === added &&
+      prev.removed === removed && prev.modified === modified ? prev : { changes: changes.length, added, removed, modified })
+    setCurrentDiff(value => Math.min(value, changes.length))
   }
 
   const navigateDiff = (direction: 1 | -1) => {
@@ -581,19 +370,27 @@ function App() {
 
   const uploadDiffFile = async (file?: File) => {
     if (!file) return
-    setCompareText(await file.text())
-    announce(`已载入右侧文档 · ${file.name}`)
+    try {
+      setCompareText(await file.text())
+      announce('已载入右侧文档 · ' + file.name)
+    } catch { announce('文件读取失败') }
   }
 
   const selectTreeNode = (node: TreeNode) => {
+    if (analyzing) return
     setPath(node.path)
-    const needle = format === 'json' ? `"${node.label}"` : node.label.replace(/^@/, '')
-    const model = editorRef.current?.getModel()
-    const match = model?.findMatches(needle, false, false, false, null, false)[0]
-    if (match) {
-      editorRef.current?.revealLineInCenter(match.range.startLineNumber)
-      editorRef.current?.setSelection(match.range)
-    }
+    setSelectedId(node.id)
+    const editor = editorRef.current
+    const model = editor?.getModel()
+    if (!editor || !model) return
+    const start = model.getPositionAt(node.start)
+    const end = model.getPositionAt(node.focusEnd)
+    const range = { startLineNumber: start.lineNumber, startColumn: start.column, endLineNumber: end.lineNumber, endColumn: end.column }
+    selecting.current = true
+    try {
+      editor.revealRangeInCenter(range)
+      editor.setSelection(range)
+    } finally { selecting.current = false }
   }
 
   const navigateTreeMatches = (direction: 1 | -1) => {
@@ -606,8 +403,10 @@ function App() {
   }
 
   const copyTreeContent = async (value: string, kind: '属性' | '值') => {
-    await navigator.clipboard.writeText(value)
-    announce(`已复制${kind} · ${value.length > 28 ? `${value.slice(0, 28)}…` : value}`)
+    try {
+      await navigator.clipboard.writeText(value)
+      announce('已复制' + kind)
+    } catch { announce('无法写入剪贴板') }
   }
 
   const resizeContentFont = (change: number) => {
@@ -652,7 +451,7 @@ function App() {
             <button onClick={() => resizeContentFont(1)} disabled={contentFontSize >= 22} title="放大内容字号">+</button>
           </div>
           <button className="icon-button" onClick={() => setDark((value) => !value)} title="切换主题"><Icon name="theme" /></button>
-          <button className="primary small" onClick={() => saveHistory()}><span>+</span> 保存快照</button>
+          <button className="primary small" onClick={() => save('快照已保存', [snapshot('手动快照')], true)}><span>+</span> 保存快照</button>
         </div>
       </header>
 
@@ -673,7 +472,7 @@ function App() {
             <button onClick={unescape}><Icon name="unescape" /><span>去转义</span></button>
             <button onClick={() => transformBase64('encode')}><Icon name="base64Encode" /><span>Base64 编码</span></button>
             <button onClick={() => transformBase64('decode')}><Icon name="base64Decode" /><span>Base64 解码</span></button>
-            <button onClick={() => announce(analyzing ? '文档仍在后台解析，请稍候' : parsed.ok ? `${format.toUpperCase()} 文档有效` : parsed.error || '文档无效')}><Icon name="validate" /><span>校验</span></button>
+            <button onClick={() => announce(analyzing ? '文档仍在后台解析，请稍候' : parsed.ok ? warning ?? `${format.toUpperCase()} 文档有效` : parsed.error || '文档无效')}><Icon name="validate" /><span>校验</span></button>
             <button onClick={convert}><Icon name="convert" /><span>转为 {format === 'json' ? 'XML' : 'JSON'}</span></button>
           </div>
           <div className="rail-section">
@@ -681,9 +480,9 @@ function App() {
             <button onClick={() => openDocument('main')}><Icon name="upload" /><span>导入文件</span></button>
             <button onClick={download}><Icon name="download" /><span>导出文件</span></button>
             <button onClick={copy}><Icon name="copy" /><span>复制内容</span></button>
-            <button className="danger" onClick={() => { saveHistory(text, format, '清空前快照'); setText('') }}><Icon name="clear" /><span>清空</span></button>
+            <button className="danger" onClick={clearMain}><Icon name="clear" /><span>清空</span></button>
           </div>
-          <input ref={fileInput} hidden type="file" accept=".json,.xml,application/json,application/xml,text/xml" onChange={(event) => upload(event.target.files?.[0])} />
+          <input ref={fileInput} hidden type="file" accept=".json,.xml,application/json,application/xml,text/xml" onChange={(event) => { upload(event.target.files?.[0]); event.target.value = '' }} />
         </aside>
 
         <section className="editor-panel">
@@ -692,26 +491,28 @@ function App() {
             <span>{format.toUpperCase()}</span>
           </div>
           <div ref={editorWrapRef} className="editor-wrap" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); upload(event.dataTransfer.files[0]) }}>
-            <Editor
-              height="100%"
-              language={format}
-              value={text}
-              onChange={(value) => setText(value ?? '')}
-              onMount={editorMounted}
-              theme={dark ? 'vs-dark' : 'light'}
-              options={{
-                minimap: { enabled: false }, fontSize: contentFontSize, lineHeight: Math.round(contentFontSize * 1.65), fontLigatures: true,
-                wordWrap: text.length >= LARGE_DOCUMENT_LENGTH ? 'off' : 'on',
-                stickyScroll: { enabled: text.length < LARGE_DOCUMENT_LENGTH },
-                folding: text.length < LARGE_DOCUMENT_LENGTH,
-                largeFileOptimizations: true,
-                automaticLayout: true,
-                padding: { top: 14 }, scrollBeyondLastLine: false, renderLineHighlight: 'gutter',
-              }}
-            />
+            <Suspense fallback={<div className="empty-state">正在加载编辑器…</div>}>
+              <Editor
+                height="100%"
+                language={format}
+                value={text}
+                onChange={(value) => setText(value ?? '')}
+                onMount={editorMounted}
+                theme={dark ? 'vs-dark' : 'light'}
+                options={{
+                  minimap: { enabled: false }, fontSize: contentFontSize, lineHeight: Math.round(contentFontSize * 1.65), fontLigatures: true,
+                  wordWrap: text.length >= LARGE_DOCUMENT_LENGTH ? 'off' : 'on',
+                  stickyScroll: { enabled: text.length < LARGE_DOCUMENT_LENGTH },
+                  folding: text.length < LARGE_DOCUMENT_LENGTH,
+                  largeFileOptimizations: true,
+                  automaticLayout: true,
+                  padding: { top: 14 }, scrollBeyondLastLine: false, renderLineHighlight: 'gutter',
+                }}
+              />
+            </Suspense>
           </div>
           <div className={`editor-status ${analyzing || parsed.ok ? '' : 'error'}`}>
-            <span>{analyzing ? '… 正在后台解析' : parsed.ok ? '✓ 语法有效' : `! ${parsed.error}`}</span>
+            <span>{analyzing ? '… 正在后台解析' : parsed.ok ? warning ?? '✓ 语法有效' : `! ${parsed.error}`}</span>
             <span>{analyzing ? `${text.length.toLocaleString()} 字符` : parsed.line ? `行 ${parsed.line}${parsed.column ? `，列 ${parsed.column}` : ''}` : `${leftLines} 行`}</span>
             <span>{analyzing ? '统计中' : formatFileSize(bytes)}</span>
           </div>
@@ -792,7 +593,7 @@ function App() {
                 {!analyzing && tree ? (
                   <>
                     {treeTruncated && <div className="large-document-notice">文档较大，树视图仅生成前 {totalNodes.toLocaleString()} 个节点；编辑、格式化和导出仍使用完整内容。</div>}
-                    <TreeRow node={tree} selected={path} onSelect={selectTreeNode} onCopy={copyTreeContent} query={treeQuery} searchExpandedPaths={treeSearch.searchExpandedPaths} matchedPaths={treeSearch.matchedPaths} />
+                    <TreeView tree={tree} selectedId={selectedId} fontSize={contentFontSize} onSelect={selectTreeNode} onCopy={copyTreeContent} query={treeQuery} searchExpandedPaths={treeSearch.searchExpandedPaths} matchedPaths={treeSearch.matchedPaths} />
                   </>
                 ) : (
                   <div className="empty-state"><b>{analyzing ? '正在后台解析' : '无法生成树'}</b><span>{analyzing ? '大型文档解析期间仍可继续编辑' : '修正文档错误后将在这里显示结构'}</span></div>
@@ -804,7 +605,7 @@ function App() {
 
           {view === 'graph' && (
             <div className="graph-view">
-              {!analyzing && tree ? <GraphView tree={tree} selectedPath={path} onSelect={selectTreeNode} dark={dark} /> : (
+              {!analyzing && tree ? <Suspense fallback={<div className="empty-state">正在加载关系图…</div>}><GraphView tree={tree} selectedPath={path} onSelect={selectTreeNode} dark={dark} /></Suspense> : (
                 <div className="empty-state"><b>{analyzing ? '正在后台解析' : '无法生成关系图'}</b><span>{analyzing ? '大型文档解析期间仍可继续编辑' : '修正文档错误后将在这里显示结构'}</span></div>
               )}
             </div>
@@ -812,14 +613,16 @@ function App() {
 
           {view === 'source' && (
             <div className="preview-view">
-              <div className="preview-head"><div><b>{format === 'json' ? 'XML' : 'JSON'} 转换预览</b><small>转换采用可逆友好的 @attribute / #text 约定</small></div><button className="primary small" onClick={convert}>应用转换</button></div>
-              <Editor
-                height="calc(100% - 66px)"
-                language={format === 'json' ? 'xml' : 'json'}
-                value={(() => { try { return convertDocument(text, format).text } catch { return '文档有效后显示转换结果' } })()}
-                theme={dark ? 'vs-dark' : 'light'}
-                options={{ readOnly: true, minimap: { enabled: false }, fontSize: contentFontSize, lineHeight: Math.round(contentFontSize * 1.65), wordWrap: 'on', automaticLayout: true, padding: { top: 14 } }}
-              />
+              <div className="preview-head"><div><b>{format === 'json' ? 'XML' : 'JSON'} 转换预览</b><small>属性用 @，文本用 #text，混合内容用 #content</small></div><button className="primary small" disabled={!preview?.result} onClick={convert}>应用转换</button></div>
+              <Suspense fallback={<div className="empty-state">正在加载编辑器…</div>}>
+                <Editor
+                  height="calc(100% - 66px)"
+                  language={format === 'json' ? 'xml' : 'json'}
+                  value={preview?.result?.text ?? preview?.error ?? '正在生成预览…'}
+                  theme={dark ? 'vs-dark' : 'light'}
+                  options={{ readOnly: true, minimap: { enabled: false }, fontSize: contentFontSize, lineHeight: Math.round(contentFontSize * 1.65), wordWrap: 'on', automaticLayout: true, padding: { top: 14 } }}
+                />
+              </Suspense>
             </div>
           )}
 
@@ -833,7 +636,7 @@ function App() {
                 <div className="diff-actions">
                   <button onClick={() => openDocument('compare')}>↑ 载入右侧</button>
                   <button onClick={() => { setText(compareText); setCompareText(text); announce('已交换左右文档') }}>⇄ 交换</button>
-                  <button onClick={() => setText('')}>× 清空左侧</button>
+                  <button onClick={clearMain}>× 清空左侧</button>
                   <button onClick={() => setCompareText('')}>× 清空右侧</button>
                   <span className="diff-divider" />
                   <label><input type="checkbox" checked={normalizeDiff} onChange={(event) => setNormalizeDiff(event.target.checked)} />格式化后比较</label>
@@ -841,36 +644,40 @@ function App() {
                   <button className={sideBySide && !compactLayout ? 'active' : ''} disabled={compactLayout} onClick={() => setSideBySide(true)} title={compactLayout ? '当前宽度下自动使用单栏' : '并排显示'}>并排</button>
                   <button className={!sideBySide || compactLayout ? 'active' : ''} onClick={() => setSideBySide(false)}>单栏</button>
                 </div>
-                <input ref={diffFileInput} hidden type="file" accept=".json,.xml,.txt,application/json,application/xml,text/*" onChange={(event) => uploadDiffFile(event.target.files?.[0])} />
+                <input ref={diffFileInput} hidden type="file" accept=".json,.xml,.txt,application/json,application/xml,text/*" onChange={(event) => { uploadDiffFile(event.target.files?.[0]); event.target.value = '' }} />
               </div>
               <div ref={diffEditorWrapRef} className="diff-editor-wrap">
-                <DiffEditor
-                  height="100%"
-                  language={format}
-                  original={diffValues.original}
-                  modified={diffValues.modified}
-                  onMount={diffEditorMounted}
-                  theme={dark ? 'vs-dark' : 'light'}
-                  options={{
-                    automaticLayout: true,
-                    renderSideBySide: sideBySide && !compactLayout,
-                    ignoreTrimWhitespace: ignoreWhitespace,
-                    originalEditable: !normalizeDiff,
-                    readOnly: normalizeDiff,
-                    renderIndicators: true,
-                    renderMarginRevertIcon: true,
-                    diffWordWrap: 'on',
-                    wordWrap: 'on',
-                    minimap: { enabled: false },
-                    fontSize: contentFontSize,
-                    lineHeight: Math.round(contentFontSize * 1.6),
-                    scrollBeyondLastLine: false,
-                    stickyScroll: { enabled: true },
-                    padding: { top: 10 },
-                    hideUnchangedRegions: { enabled: false },
-                    diffAlgorithm: 'advanced',
-                  }}
-                />
+                <Suspense fallback={<div className="empty-state">正在加载编辑器…</div>}>
+                  <DocumentDiff
+                    key={normalizeDiff ? 'preview' : 'editable'}
+                    language={format}
+                    original={diffValues.original}
+                    modified={diffValues.modified}
+                    onEditor={editor => { diffEditorRef.current = editor }}
+                    onDiff={refreshDiffStats}
+                    onOriginal={setText}
+                    onModified={setCompareText}
+                    options={{
+                      automaticLayout: true,
+                      renderSideBySide: sideBySide && !compactLayout,
+                      ignoreTrimWhitespace: ignoreWhitespace,
+                      originalEditable: !normalizeDiff,
+                      readOnly: normalizeDiff,
+                      renderIndicators: true,
+                      renderMarginRevertIcon: !normalizeDiff,
+                      diffWordWrap: 'on',
+                      wordWrap: 'on',
+                      minimap: { enabled: false },
+                      fontSize: contentFontSize,
+                      lineHeight: Math.round(contentFontSize * 1.6),
+                      scrollBeyondLastLine: false,
+                      stickyScroll: { enabled: true },
+                      padding: { top: 10 },
+                      hideUnchangedRegions: { enabled: false },
+                      diffAlgorithm: 'advanced',
+                    }}
+                  />
+                </Suspense>
                 {!compareText && (
                   <div className="diff-empty-hint">
                     <b>把另一份文档粘贴到右侧</b>
@@ -887,7 +694,7 @@ function App() {
                 <span>{normalizeDiff ? '规范化比较' : `${format.toUpperCase()} 文本比较`} · 字符级定位</span>
                 <div className="diff-nav">
                   <button onClick={() => navigateDiff(-1)} title="上一处差异">↑</button>
-                  <strong>{diffStats.changes ? `${currentDiff || 1} / ${diffStats.changes}` : '0 / 0'}</strong>
+                  <strong>{diffStats.changes ? `${currentDiff} / ${diffStats.changes}` : '0 / 0'}</strong>
                   <button onClick={() => navigateDiff(1)} title="下一处差异">↓</button>
                 </div>
               </div>
@@ -896,9 +703,9 @@ function App() {
 
           {view === 'history' && (
             <div className="history-view">
-              <div className="history-head"><div><b>本地历史</b><small>最多保存 12 条，仅存储在当前浏览器</small></div><button onClick={() => { setHistory([]); localStorage.removeItem(HISTORY_KEY) }}>清除记录</button></div>
+              <div className="history-head"><div><b>本地历史</b><small>最多 12 条，大文档仅在本次会话保留最近一条</small></div><label><input type="checkbox" checked={automatic} onChange={toggle} />自动快照</label><button onClick={clear}>清除记录</button></div>
               {history.length ? history.map((entry) => (
-                <button className="history-card" key={entry.id} onClick={() => { setText(entry.text); setFormat(entry.format); announce('已恢复快照') }}>
+                <button className="history-card" key={entry.id} onClick={() => { if (!canReplace()) return; save('已恢复快照', [snapshot('恢复前快照')]); setText(entry.text); setFormat(entry.format) }}>
                   <span className="history-format">{entry.format.toUpperCase()}</span>
                   <div><b>{entry.label}</b><small>{new Date(entry.id).toLocaleString('zh-CN')} · {entry.text.split('\n').length} 行</small></div>
                   <span>恢复 →</span>

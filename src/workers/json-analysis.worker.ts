@@ -16,7 +16,7 @@ context.onmessage = (event: MessageEvent<{ id: number; text: string; maxNodes: n
   const { id, text, maxNodes } = event.data
   const parsed = parseDocument(text, 'json')
   const treeResult = toTreeLimited(parsed, maxNodes)
-  const { value: _value, ...summary } = parsed
+  const { value: _value, source: _source, ...summary } = parsed
   context.postMessage({ id, parsed: summary, ...treeResult, ...documentStats(text) })
 }
 

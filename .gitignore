@@ -9,3 +9,6 @@ vite.config.d.ts
 .env
 .env.*
 !.env.example
+
+test-results/
+playwright-report/

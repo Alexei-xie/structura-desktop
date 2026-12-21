@@ -116,9 +116,6 @@ button { color: inherit; }
 .tree-search-meta button:disabled { opacity: .4; cursor: default; }
 .tree-content { min-height: 0; overflow: auto; padding: 8px 0; }
 .large-document-notice { margin: 4px 12px 10px; padding: 8px 10px; border: 1px solid color-mix(in srgb, #f1c75b 42%, var(--line)); border-radius: 7px; background: color-mix(in srgb, #f1c75b 8%, var(--panel)); color: var(--muted); font-size: 11px; line-height: 1.5; }
-.tree-load-more { margin-top: 3px; margin-bottom: 3px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel-2); color: var(--accent-2); font-size: 10px; cursor: pointer; }
-.tree-load-more:hover { border-color: var(--accent); color: var(--accent); }
-.tree-omitted { padding: 5px 0; color: var(--muted); font-size: 10px; }
 .tree-row { width: 100%; min-height: calc(var(--content-font-size, 14px) + 18px); display: flex; align-items: center; gap: 7px; padding-right: 12px; border: 0; border-left: 2px solid transparent; background: transparent; text-align: left; cursor: pointer; outline: none; }
 .tree-row:hover { background: var(--panel-2); }
 .tree-row.search-hit { background: color-mix(in srgb, #f1c75b 5%, var(--panel)); }
